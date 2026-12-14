@@ -163,7 +163,16 @@ func (c *Client) ReserveFunds(ctx context.Context, orgID string, in ReserveReque
 		in.Metadata = map[string]any{} // billing's model rejects null
 	}
 	var out reserveResponse
-	if err := c.http.POST(ctx, "/billing/"+org+"/reserve", in, &out); err != nil {
+	// v0.3.3: with a RequestID, billing's 409 IDEMPOTENCY_IN_PROGRESS (an earlier attempt with this id
+	// still running — typically after a timeout) is repeated with the same id; billing then returns that
+	// attempt's reservation. Without a RequestID nothing is repeated.
+	route := "reserve_unkeyed"
+	if in.RequestID != "" {
+		route = "reserve_keyed"
+	}
+	if err := c.retrying(ctx, route, false, func() error {
+		return c.http.POST(ctx, "/billing/"+org+"/reserve", in, &out)
+	}); err != nil {
 		status, body := errorBody(err)
 		detail, _ := body["detail"].(map[string]any)
 		switch status {
@@ -222,6 +231,12 @@ func (o RefundOutcome) HoldMayRemain() bool { return o == RefundFailed }
 // RefundReservationOutcome calls POST /billing/{org_id}/refund and classifies the answer ONLY from
 // billing's stable error `code` (never the free text). Never returns an error: a transport failure
 // or an unknown answer is RefundFailed (fail loud — a hold may remain).
+//
+// v0.3.3: a 502 / 503 / 504, no HTTP answer at all, and 409 IDEMPOTENCY_IN_PROGRESS are repeated with
+// the same request first (3 attempts, 100 ms / 200 ms or Retry-After, capped at 2 s). Billing answers
+// 503 "Refund temporarily unavailable; retry request" when the refund arrives milliseconds after its
+// reserve and it cannot read the hold back yet — without the repeat that hold stayed locked until it
+// expired. RefundFailed is what remains after the attempts.
 func (c *Client) RefundReservationOutcome(ctx context.Context, orgID, reservationID, reason string) RefundOutcome {
 	org, err := seg("RefundReservationOutcome", "org id", orgID)
 	if err != nil || strings.TrimSpace(reservationID) == "" {
@@ -232,7 +247,9 @@ func (c *Client) RefundReservationOutcome(ctx context.Context, orgID, reservatio
 		reason = "cancelled"
 	}
 	body := map[string]string{"reservation_id": reservationID, "reason": reason}
-	if err := c.http.POST(ctx, "/billing/"+org+"/refund", body, nil); err != nil {
+	if err := c.retrying(ctx, "refund", true, func() error {
+		return c.http.POST(ctx, "/billing/"+org+"/refund", body, nil)
+	}); err != nil {
 		status, b := errorBody(err)
 		code, _ := b["code"].(string)
 		switch {

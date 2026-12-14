@@ -3,6 +3,71 @@
 All notable changes to `ab0t-quota-go`. Semantic versioning: a change that
 requires you to do something to keep working is at least a MINOR.
 
+## [0.3.3] — 2026-12-14
+
+The library reads billing's answers by their code, so a lost race or a refund right after a reserve is retried
+instead of dropped. A PATCH: your code compiles unchanged, nothing was removed, and nothing you configured changes
+meaning. Same contract as the Python `ab0t-quota` 0.7.4 (shared vectors
+`testdata/billing_error_outcomes_golden_20261213.json`, byte-identical in both repos). Read
+[`migrations/v0.3.2-to-v0.3.3/`](migrations/v0.3.2-to-v0.3.3/CLIENT_NOTICE.md) (a copy-paste notice and
+`MIGRATION.md`).
+
+- Settlement: billing's "no billing account" 404 is recognised by its code `BILLING_ACCOUNT_NOT_FOUND` (the detail text
+  stays a fallback for an older billing). The shared conformance contract now records the rule Go has followed since
+  v0.1.11 — 401 / 403 / a route 404 retry, never void — and Python 0.7.4 follows it too.
+
+Billing's December 2026 release answers a refund milliseconds after its reserve with 503 "Refund temporarily
+unavailable; retry request", a keyed request still in flight with 409 `IDEMPOTENCY_IN_PROGRESS`, lost races with
+409 `CONCURRENT_MODIFICATION`, and refuses half-priced or unreadable usage with 422.
+
+### Fixed
+
+- **A refund right after a reserve is no longer stranded.** `RefundReservationOutcome` (and so `meter.Run.Abort` /
+  `Close`) repeats a 502 / 503 / 504, a missing HTTP answer, and 409 `IDEMPOTENCY_IN_PROGRESS` with the same request
+  — 3 attempts, 100 ms then 200 ms, or billing's `Retry-After` capped at 2 s — before `RefundFailed`. Before, the hold
+  stayed locked until it expired.
+- **A keyed reserve still in flight is no longer a failed launch.** `ReserveFunds` with a `RequestID` repeats 409
+  `IDEMPOTENCY_IN_PROGRESS` with the same id; billing returns that attempt's reservation. The meter's existing
+  one-retry on a 502/503/504 met exactly this 409 after a timeout. Without a `RequestID` nothing is repeated.
+- **A commit still in flight is retryable.** `CommitReservationResult` repeats 409 `IDEMPOTENCY_IN_PROGRESS` in the
+  call and then reports `CommitConflict` (`Retryable()`); `IDEMPOTENCY_PRIOR_INCOMPLETE` and
+  `OPERATION_REPLAY_UNAVAILABLE` are `CommitConflict` too. All three were `CommitFailed`.
+- **The HTTPS lifecycle intake's retry-class 409 is retried.** Billing's intake documents 409 as "retry with
+  backoff"; `LifecyclePublisher` retries a 409 `CONCURRENT_MODIFICATION` / `IDEMPOTENCY_*` /
+  `OPERATION_REPLAY_UNAVAILABLE` like a 503 (then PENDING in the outbox). Any other 409 is still a refusal.
+- `httpx.Error.RetryAfter()` (internal) read nothing and always returned 0; it now reads the response's
+  `Retry-After` (delta-seconds or an HTTP date).
+
+### Changed
+
+- **Usage billing refuses is refused here, loudly.** `RecordUsage` no longer sends a row billing answers 422 —
+  exactly one of `Cost` / `PlatformFee` set, a `Timestamp` that is not ISO 8601, a `ComputeTime` that is NaN,
+  infinite or negative. It logs one `slog.Error` ("billing record usage REFUSED before sending", with `reason`) and
+  returns nil (the best-effort contract). Before, the row was sent and the 422 swallowed with a WARN (NaN / Inf
+  failed to encode, also a WARN). A timestamp form Go's layouts cannot judge (ISO basic format, week dates) is sent and
+  billing decides. `RecordResourceUsage` always sends both prices and is unaffected.
+
+### Added
+
+- `billing.ClassifyBillingAnswer(route, status, code)` (`Classification{Outcome, RetryInCall}`; routes from
+  `BillingRoutes()` — `refund`, `commit`, `reserve_keyed`, `reserve_unkeyed`, `tier`, `grant`, `reset`, `settle`,
+  `lifecycle_intake`, `signup_gift`; the grant / reset / tier rows have no caller here yet — no Stripe route — and are
+  the contract a future one inherits), `IsRetryClass409`, `RetryWait`, `RetryAfterCap`, `ParseRetryAfter`,
+  `UsageRowRefusal` (+ `UsageHalfPriced` / `UsageTimestamp` / `UsageComputeTime`), `(*Client).SetRetrySleep` (tests,
+  custom clocks).
+
+### Docs
+
+- `SettleActivation`: the 409 comment said "THE BOOKS ARE CORRECT — not an error"; a settle 409 is ambiguous and is
+  retried (as the outbox settler always did), and since Dec 2026 also covers a lost race.
+- `GrantPromotionalCredit` lists the 409 codes (a lost race, a key in flight); `RecordUsage` says only omitting BOTH
+  prices is the billing-priced path; `CommitOutcome` notes a 404 can be a commit that lost to a refund.
+
+### Upgrading
+
+`go get github.com/ab0t-com/ab0t-quota-go@v0.3.3`. Nothing else is required. Upgrade before billing's December 2026
+release reaches you if you refund holds (directly or through the meter).
+
 ## [0.3.2] — 2026-11-28
 
 The library tells you on day one when your setup cannot move money the way your config says. A PATCH:

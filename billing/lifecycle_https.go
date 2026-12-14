@@ -8,6 +8,9 @@ package billing
 //	200 {"accepted": true, "outcome": "..."}                   delivered
 //	408 / 429 / 5xx / no answer                                retried here with backoff, then kept PENDING
 //	                                                           in the outbox for the drain loop
+//	409 CONCURRENT_MODIFICATION / IDEMPOTENCY_IN_PROGRESS /   (v0.3.3) the same — billing's intake documents
+//	    IDEMPOTENCY_PRIOR_INCOMPLETE / OPERATION_REPLAY_UNAVAILABLE   409 as "retry with backoff"; any other 409
+//	                                                           keeps the refused path below
 //	any other 4xx, or 2xx without accepted: true, or no org_id refused: outbox.ErrPublishRefused — the
 //	                                                           emitter settles a terminal event against
 //	                                                           billing and voids + alerts any other
@@ -112,14 +115,15 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// lifecycleRetryable: no HTTP answer, or 408 / 429 / any 5xx (billing's 503 = retry).
+// lifecycleRetryable: no HTTP answer, or 408 / 429 / any 5xx (billing's 503 = retry), or (v0.3.3) a 409
+// whose code says retry (ClassifyBillingAnswer "lifecycle_intake" — the table shared with Python).
 func lifecycleRetryable(err error) bool {
 	if errors.Is(err, ErrInvalidRequest) || errors.Is(err, ErrLifecycleRejected) {
 		return false
 	}
-	var he *httpx.Error
-	if errors.As(err, &he) {
-		return he.Status == 408 || he.Status == 429 || he.Status >= 500
+	if status, code, he := httpCode(err); he != nil {
+		cls, cerr := ClassifyBillingAnswer("lifecycle_intake", status, code)
+		return cerr == nil && cls.RetryInCall
 	}
 	return true
 }

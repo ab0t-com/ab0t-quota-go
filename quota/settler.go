@@ -90,7 +90,10 @@ func classifySettleError(err error) error {
 	case httpx.IsStatus(err, 409):
 		return outbox.ErrSettleRefused409
 	case httpx.IsStatus(err, 404):
-		if errors.As(err, &he) && strings.Contains(he.Body, "Billing account not found") {
+		// Billing's coded answer (`"code":"BILLING_ACCOUNT_NOT_FOUND"`, same rule as Python 0.7.4); the detail text is
+		// kept as a fallback for an older billing that sent no code.
+		if errors.As(err, &he) && (strings.Contains(he.Body, `"BILLING_ACCOUNT_NOT_FOUND"`) ||
+			strings.Contains(he.Body, "Billing account not found")) {
 			return outbox.ErrSettlePermanent
 		}
 		return outbox.ErrSettleTransient // a route / proxy 404: the request never reached settle

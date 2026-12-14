@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"time"
 
 	"github.com/ab0t-com/ab0t-quota-go/internal/httpx"
 	"github.com/ab0t-com/ab0t-quota-go/mesh"
@@ -15,6 +16,8 @@ import (
 // Client is the typed billing client.
 type Client struct {
 	http *httpx.Client
+	// sleep is the wait between in-call retries (v0.3.3; nil = a ctx-aware timer). SetRetrySleep.
+	sleep func(ctx context.Context, d time.Duration) error
 }
 
 // New constructs a Client from a mesh.URLs bundle. Returns nil + error if
@@ -98,8 +101,11 @@ func (c *Client) GrantCredit(ctx context.Context, in CreditGrantRequest) (*Credi
 // per in.IdempotencyKey: billing answers a repeat with the original result.
 // Billing's refusals come back as *httpx.Error with the real status: 400 (over
 // the per-grant or lifetime cap), 403 (your key cannot grant for this org), 409
-// (a concurrent grant for this org, or a prior attempt with this key did not
-// finish — retry with the SAME key), 422 (bad request), 429 (grant rate limit).
+// (a concurrent grant for this org, a lost race after billing's own retries —
+// code CONCURRENT_MODIFICATION — or a prior attempt with this key in flight / not
+// finished — IDEMPOTENCY_IN_PROGRESS / _PRIOR_INCOMPLETE: retry with the SAME key;
+// ClassifyBillingAnswer("grant", …) reads them), 422 (bad request), 429 (grant
+// rate limit; retries of one key no longer count toward it).
 func (c *Client) GrantPromotionalCredit(ctx context.Context, orgID string, in PromotionalCreditRequest) (*UpdateBalanceResponse, error) {
 	if err := checkGrant("GrantPromotionalCredit", orgID, in.Amount, in.IdempotencyKey); err != nil {
 		return nil, err
@@ -213,16 +219,29 @@ func (c *Client) Heartbeat(ctx context.Context, in HeartbeatRequest) error {
 // and ReservationID (see ticket 20260615_inter_service_contract_drift,
 // WORKFLOW_FINDINGS section 2). Best-effort: errors are logged and swallowed.
 //
-// ⚠ Cost and PlatformFee are omitempty: a row that leaves them EMPTY is sent
+// ⚠ Cost and PlatformFee are omitempty: a row that leaves BOTH empty is sent
 // without them, and billing then prices it with its fallback rates and minimum
 // charge (billing app/services/usage_service.py) — debiting the customer for what
 // is meant to be a count. Always set Cost: "0" and PlatformFee: "0" on a metering
 // row. (Not defaulted by the library: some callers rely on omission to ask billing
-// to price the row — ticket 20261016, B-09, an owner decision.)
+// to price the row — ticket 20261016, B-09, an owner decision.) Setting only ONE of
+// the two is refused by billing with 422 (Dec 2026; before that the amount was
+// silently dropped and the row re-priced); so are a Timestamp that is not ISO 8601
+// and a ComputeTime that is NaN, infinite or negative.
+//
+// v0.3.3: such a row is REFUSED HERE, before any network — one slog.Error naming the
+// rule, nil returned (the best-effort contract) — instead of being sent and lost to a
+// swallowed 422. UsageRowRefusal(in) tells you the same thing up front.
 func (c *Client) RecordUsage(ctx context.Context, in RecordUsageRequest) error {
 	org, err := seg("RecordUsage", "org id", in.OrgID)
 	if err != nil {
 		slog.Warn("billing record usage refused", "err", err)
+		return nil
+	}
+	if reason := UsageRowRefusal(in); reason != "" {
+		slog.Error("billing record usage REFUSED before sending — billing answers this row 422, so it was not "+
+			"sent; the usage row is NOT recorded. Fix the caller.", "org", in.OrgID, "request_id", in.RequestID,
+			"reason", reason, "rule", usageRefusalText[reason])
 		return nil
 	}
 	if err := c.http.POST(ctx, "/billing/usage/"+org+"/", in, nil); err != nil {
@@ -248,8 +267,14 @@ func (c *Client) RecordUsage(ctx context.Context, in RecordUsageRequest) error {
 // no money moves. Status codes are billing's real contract, read from its handler
 // (app/api/billing.py:720 -> app/core/reservation.py:1110):
 //
-//	409 - not eligible: /commit already took this money, or the reservation is
-//	      still live. THE BOOKS ARE CORRECT — not an error, not a revenue loss.
+//	409 - AMBIGUOUS — retry it later; never treat it as success, never void.
+//	      One opaque 409 covers "not eligible" (/commit already took this money —
+//	      or the reservation is still LIVE and the money is NOT taken yet, or the
+//	      org does not match) and, since Dec 2026, CONCURRENT_MODIFICATION "Concurrent
+//	      settlement conflict; retry request" (a lost race). The outbox settler
+//	      retries every 409 (quota.classifySettleError → ErrSettleRefused409).
+//	      (This comment used to say "THE BOOKS ARE CORRECT — not an error"; the
+//	      settler never acted on that.)
 //	400 - negative cost (refused; it would CREDIT the customer).
 //	404 - no billing account for this org.
 //	5xx - transient; the settlement did not land, or landed and the response was

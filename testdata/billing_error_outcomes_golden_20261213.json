@@ -1,0 +1,188 @@
+{
+  "description": "ab0t-quota 0.7.4 / ab0t-quota-go v0.3.3 — what each billing ERROR answer means to the library, read from the HTTP status AND billing's stable top-level `code` (never the status alone, never the free-text detail). One row per (route, status, code); code null = billing sent no code (an older billing, or a plain HTTPException). `outcome` = the library's final answer when every attempt gets this answer; `retry_in_call` = the library first repeats the SAME request (same key / same body) inside the call, at most retry_policy.in_call_attempts times in total, waiting per retry_policy. Billing answers that are not listed fall to each route's `default` row (probed with status 418 / code TEAPOT, or the default's `probe_status`). Byte-identical in both repositories (Python tests/, Go testdata/); both suites load it.",
+  "retry_class_409_codes": [
+    "CONCURRENT_MODIFICATION",
+    "IDEMPOTENCY_IN_PROGRESS",
+    "IDEMPOTENCY_PRIOR_INCOMPLETE",
+    "OPERATION_REPLAY_UNAVAILABLE"
+  ],
+  "retry_policy": {
+    "in_call_attempts": 3,
+    "in_call_backoff_seconds": [0.1, 0.2],
+    "retry_after_cap_seconds": 2.0,
+    "wait_rule": "wait before retry n (n = 1, 2) = min(retry_after_cap_seconds, max(in_call_backoff_seconds[n-1], Retry-After seconds when billing sent one)); a Retry-After that is absent or unreadable counts as 0",
+    "wait_vectors": [
+      {"retry": 1, "retry_after": null, "wait_seconds": 0.1},
+      {"retry": 2, "retry_after": null, "wait_seconds": 0.2},
+      {"retry": 1, "retry_after": "1", "wait_seconds": 1.0},
+      {"retry": 2, "retry_after": "0", "wait_seconds": 0.2},
+      {"retry": 1, "retry_after": "5", "wait_seconds": 2.0},
+      {"retry": 1, "retry_after": "soon", "wait_seconds": 0.1},
+      {"retry": 1, "retry_after": "-3", "wait_seconds": 0.1}
+    ],
+    "signup_gift_attempts": 3,
+    "signup_gift_backoff_seconds": [1.0, 2.0],
+    "signup_gift_note": "the sign-up gift's grant is repeated with the same idempotency key: Python inside grant_initial_credit_for_user, Go through the handler ledger (handlerledger.DefaultRetry: 3 attempts, 1 s then 2 s)"
+  },
+  "routes": {
+    "refund": {
+      "default": {"outcome": "failed", "retry_in_call": false},
+      "rows": [
+        {"status": 503, "code": "SERVICE_UNAVAILABLE", "outcome": "failed", "retry_in_call": true, "note": "billing R3: the hold's index row is not readable yet (a refund milliseconds after the reserve) — retry is always safe"},
+        {"status": 503, "code": null, "outcome": "failed", "retry_in_call": true},
+        {"status": 502, "code": null, "outcome": "failed", "retry_in_call": true},
+        {"status": 504, "code": null, "outcome": "failed", "retry_in_call": true},
+        {"status": 409, "code": "IDEMPOTENCY_IN_PROGRESS", "outcome": "failed", "retry_in_call": true, "note": "the same refund is in flight"},
+        {"status": 409, "code": "RESERVATION_NOT_ACTIVE", "outcome": "already_terminal", "retry_in_call": false},
+        {"status": 409, "code": "RESERVATION_ALREADY_SETTLED", "outcome": "already_settled", "retry_in_call": false},
+        {"status": 404, "code": "RESERVATION_NOT_FOUND", "outcome": "not_found", "retry_in_call": false},
+        {"status": 409, "code": "IDEMPOTENCY_KEY_REUSED", "outcome": "failed", "retry_in_call": false},
+        {"status": 409, "code": null, "outcome": "failed", "retry_in_call": false},
+        {"status": 500, "code": "INTERNAL_ERROR", "outcome": "failed", "retry_in_call": false},
+        {"status": 401, "code": "UNAUTHORIZED", "outcome": "failed", "retry_in_call": false}
+      ]
+    },
+    "commit": {
+      "default": {"outcome": "failed", "retry_in_call": false},
+      "rows": [
+        {"status": 409, "code": "IDEMPOTENCY_IN_PROGRESS", "outcome": "conflict", "retry_in_call": true, "note": "the same commit is in flight; conflict = retryable"},
+        {"status": 409, "code": "IDEMPOTENCY_PRIOR_INCOMPLETE", "outcome": "conflict", "retry_in_call": false},
+        {"status": 409, "code": "OPERATION_REPLAY_UNAVAILABLE", "outcome": "conflict", "retry_in_call": false},
+        {"status": 409, "code": "CONCURRENT_MODIFICATION", "outcome": "conflict", "retry_in_call": false},
+        {"status": 409, "code": "RESERVATION_COMMIT_CONFLICT", "outcome": "conflict", "retry_in_call": false},
+        {"status": 409, "code": "RESERVATION_ALREADY_SETTLED", "outcome": "already_settled", "retry_in_call": false},
+        {"status": 409, "code": "RESERVATION_NOT_ACTIVE", "outcome": "not_active", "retry_in_call": false},
+        {"status": 404, "code": "RESERVATION_NOT_FOUND", "outcome": "not_found", "retry_in_call": false, "note": "also a commit that lost to a refund (billing R3)"},
+        {"status": 404, "code": null, "outcome": "not_found", "retry_in_call": false},
+        {"status": 503, "code": "COMMIT_UNAVAILABLE", "outcome": "unavailable", "retry_in_call": false},
+        {"status": 402, "code": null, "outcome": "insufficient_funds", "retry_in_call": false},
+        {"status": 409, "code": null, "outcome": "failed", "retry_in_call": false},
+        {"status": 422, "code": null, "outcome": "failed", "retry_in_call": false}
+      ]
+    },
+    "reserve_keyed": {
+      "default": {"outcome": "error", "retry_in_call": false},
+      "rows": [
+        {"status": 409, "code": "IDEMPOTENCY_IN_PROGRESS", "outcome": "error", "retry_in_call": true, "note": "a reserve with a request_id whose first attempt is still running (typically after a timeout); billing then returns that attempt's reservation"},
+        {"status": 409, "code": "IDEMPOTENCY_PRIOR_INCOMPLETE", "outcome": "error", "retry_in_call": false},
+        {"status": 402, "code": null, "outcome": "insufficient_funds", "retry_in_call": false},
+        {"status": 429, "code": "DAILY_LIMIT_EXCEEDED", "outcome": "limited", "retry_in_call": false},
+        {"status": 503, "code": "SERVICE_UNAVAILABLE", "outcome": "error", "retry_in_call": false, "note": "the meter retries a 502/503/504 reserve once itself, with the same request_id"}
+      ]
+    },
+    "reserve_unkeyed": {
+      "default": {"outcome": "error", "retry_in_call": false},
+      "rows": [
+        {"status": 409, "code": "IDEMPOTENCY_IN_PROGRESS", "outcome": "error", "retry_in_call": false, "note": "no request_id: the library never repeats an unkeyed reserve"}
+      ]
+    },
+    "tier": {
+      "default": {"outcome": "error", "retry_in_call": false},
+      "rows": [
+        {"status": 409, "code": "CONCURRENT_MODIFICATION", "outcome": "error", "retry_in_call": true, "note": "billing R1: another tier write raced this one; the same PUT is safe to repeat"},
+        {"status": 409, "code": "TIER_DOWNGRADE_REFUSED", "outcome": "error", "retry_in_call": false},
+        {"status": 409, "code": null, "outcome": "error", "retry_in_call": false}
+      ]
+    },
+    "grant": {
+      "default": {"outcome": "failed_permanent", "retry_in_call": false},
+      "rows": [
+        {"status": 409, "code": "CONCURRENT_MODIFICATION", "outcome": "deferred_transient", "retry_in_call": false, "note": "a lost race (billing R5) — the webhook answers 503 so Stripe redelivers; idempotent on invoice:{id}:credit_grant"},
+        {"status": 409, "code": "IDEMPOTENCY_IN_PROGRESS", "outcome": "deferred_transient", "retry_in_call": false},
+        {"status": 409, "code": "IDEMPOTENCY_PRIOR_INCOMPLETE", "outcome": "deferred_transient", "retry_in_call": false},
+        {"status": 409, "code": "OPERATION_REPLAY_UNAVAILABLE", "outcome": "deferred_transient", "retry_in_call": false},
+        {"status": 503, "code": "SERVICE_UNAVAILABLE", "outcome": "deferred_transient", "retry_in_call": false},
+        {"status": 500, "code": null, "outcome": "deferred_transient", "retry_in_call": false},
+        {"status": 502, "code": null, "outcome": "deferred_transient", "retry_in_call": false},
+        {"status": 504, "code": null, "outcome": "deferred_transient", "retry_in_call": false},
+        {"status": 429, "code": null, "outcome": "deferred_transient", "retry_in_call": false},
+        {"status": 409, "code": null, "outcome": "failed_permanent", "retry_in_call": false},
+        {"status": 409, "code": "IDEMPOTENCY_KEY_REUSED", "outcome": "failed_permanent", "retry_in_call": false},
+        {"status": 400, "code": "AMOUNT_ABOVE_LIMIT", "outcome": "failed_permanent", "retry_in_call": false},
+        {"status": 422, "code": null, "outcome": "failed_permanent", "retry_in_call": false},
+        {"status": 403, "code": "FORBIDDEN", "outcome": "failed_permanent", "retry_in_call": false}
+      ]
+    },
+    "reset": {
+      "default": {"outcome": "failed", "retry_in_call": false},
+      "rows": [
+        {"status": 409, "code": "RESET_SOURCE_TIER_MISMATCH", "outcome": "skipped_safety_check", "retry_in_call": false, "note": "the real safety refusal: the stored credit came from another tier"},
+        {"status": 409, "code": null, "outcome": "skipped_safety_check", "retry_in_call": false, "note": "an older billing that sends no code"},
+        {"status": 409, "code": "CONCURRENT_MODIFICATION", "outcome": "deferred_transient", "retry_in_call": false, "note": "a lost race — the webhook answers 503 so Stripe redelivers; never read as a skip"},
+        {"status": 409, "code": "IDEMPOTENCY_IN_PROGRESS", "outcome": "deferred_transient", "retry_in_call": false},
+        {"status": 409, "code": "IDEMPOTENCY_PRIOR_INCOMPLETE", "outcome": "deferred_transient", "retry_in_call": false},
+        {"status": 409, "code": "OPERATION_REPLAY_UNAVAILABLE", "outcome": "deferred_transient", "retry_in_call": false},
+        {"status": 409, "code": "IDEMPOTENCY_KEY_REUSED", "outcome": "failed", "retry_in_call": false, "note": "a coded 409 the library does not know is loud (failed), never a silent skip"},
+        {"status": 503, "code": "SERVICE_UNAVAILABLE", "outcome": "deferred_transient", "retry_in_call": false},
+        {"status": 500, "code": null, "outcome": "deferred_transient", "retry_in_call": false},
+        {"status": 429, "code": null, "outcome": "deferred_transient", "retry_in_call": false},
+        {"status": 400, "code": null, "outcome": "failed", "retry_in_call": false},
+        {"status": 404, "code": "NOT_FOUND", "outcome": "failed", "retry_in_call": false}
+      ]
+    },
+    "settle": {
+      "default": {"outcome": "retry", "retry_in_call": false, "probe_status": 507, "note": "an unlisted 5xx or 4xx retries; aligned 2026-12-14 — configuration faults (401 / 403 / a route 404) retry in BOTH libraries (Go since v0.1.11, Python since 0.7.4)"},
+      "rows": [
+        {"status": 409, "code": "CONCURRENT_MODIFICATION", "outcome": "retry", "retry_in_call": false, "note": "pin: every settle 409 is retried later from the outbox, never acked, never voided"},
+        {"status": 409, "code": null, "outcome": "retry", "retry_in_call": false},
+        {"status": 503, "code": "SERVICE_UNAVAILABLE", "outcome": "retry", "retry_in_call": false},
+        {"status": 400, "code": null, "outcome": "unsettleable", "retry_in_call": false},
+        {"status": 422, "code": null, "outcome": "unsettleable", "retry_in_call": false},
+        {"status": 401, "code": null, "outcome": "retry", "retry_in_call": false, "note": "a rotated / expired key heals when fixed — never void money over it"},
+        {"status": 403, "code": null, "outcome": "retry", "retry_in_call": false},
+        {"status": 404, "code": "NOT_FOUND", "outcome": "retry", "retry_in_call": false, "note": "a route / proxy 404 never reached settle"},
+        {"status": 404, "code": "BILLING_ACCOUNT_NOT_FOUND", "outcome": "unsettleable", "retry_in_call": false, "note": "billing's real no-account answer — permanent"}
+      ]
+    },
+    "lifecycle_intake": {
+      "default": {"outcome": "refused", "retry_in_call": false},
+      "rows": [
+        {"status": 409, "code": "CONCURRENT_MODIFICATION", "outcome": "retry", "retry_in_call": true, "note": "billing's intake documents 409 as retry; the retry-class codes are retried, other 409s keep the refused path (which settles a terminal event)"},
+        {"status": 409, "code": "IDEMPOTENCY_IN_PROGRESS", "outcome": "retry", "retry_in_call": true},
+        {"status": 409, "code": "IDEMPOTENCY_PRIOR_INCOMPLETE", "outcome": "retry", "retry_in_call": true},
+        {"status": 409, "code": "OPERATION_REPLAY_UNAVAILABLE", "outcome": "retry", "retry_in_call": true},
+        {"status": 503, "code": "SERVICE_UNAVAILABLE", "outcome": "retry", "retry_in_call": true},
+        {"status": 500, "code": null, "outcome": "retry", "retry_in_call": true},
+        {"status": 429, "code": null, "outcome": "retry", "retry_in_call": true},
+        {"status": 408, "code": null, "outcome": "retry", "retry_in_call": true},
+        {"status": 409, "code": null, "outcome": "refused", "retry_in_call": false},
+        {"status": 409, "code": "LIFECYCLE_EVENT_REFUSED", "outcome": "refused", "retry_in_call": false},
+        {"status": 404, "code": null, "outcome": "refused", "retry_in_call": false},
+        {"status": 422, "code": null, "outcome": "refused", "retry_in_call": false},
+        {"status": 402, "code": null, "outcome": "refused", "retry_in_call": false}
+      ]
+    },
+    "signup_gift": {
+      "default": {"outcome": "not_granted", "retry_in_call": false},
+      "rows": [
+        {"status": 409, "code": "CONCURRENT_MODIFICATION", "outcome": "not_granted", "retry_in_call": true, "note": "repeated with the same idempotency key (retry_policy.signup_gift_*); never dropped on the first answer"},
+        {"status": 409, "code": "IDEMPOTENCY_IN_PROGRESS", "outcome": "not_granted", "retry_in_call": true},
+        {"status": 409, "code": "IDEMPOTENCY_PRIOR_INCOMPLETE", "outcome": "not_granted", "retry_in_call": true},
+        {"status": 409, "code": "OPERATION_REPLAY_UNAVAILABLE", "outcome": "not_granted", "retry_in_call": true},
+        {"status": 503, "code": "SERVICE_UNAVAILABLE", "outcome": "not_granted", "retry_in_call": true},
+        {"status": 500, "code": null, "outcome": "not_granted", "retry_in_call": true},
+        {"status": 502, "code": null, "outcome": "not_granted", "retry_in_call": true},
+        {"status": 504, "code": null, "outcome": "not_granted", "retry_in_call": true},
+        {"status": 429, "code": null, "outcome": "not_granted", "retry_in_call": true}
+      ]
+    }
+  },
+  "usage_body": {
+    "description": "POST /billing/usage/{org_id}/ bodies billing refuses with 422 (A-7). The library refuses them locally — no HTTP call, one ERROR log, the best-effort return ({} in Python, nil in Go) — instead of sending them and swallowing the 422. compute_time is a JSON string here only so the file stays valid JSON; tests convert it to a float.",
+    "cases": [
+      {"name": "both prices", "cost": "0", "platform_fee": "0", "verdict": "send"},
+      {"name": "neither price (billing prices the row)", "verdict": "send"},
+      {"name": "cost only", "cost": "1.00", "verdict": "refuse", "reason": "half_priced"},
+      {"name": "platform_fee only", "platform_fee": "0.10", "verdict": "refuse", "reason": "half_priced"},
+      {"name": "ISO timestamp with Z", "cost": "0", "platform_fee": "0", "timestamp": "2026-12-13T10:00:00Z", "verdict": "send"},
+      {"name": "ISO timestamp with offset and fraction", "cost": "0", "platform_fee": "0", "timestamp": "2026-12-13T10:00:00.123456+00:00", "verdict": "send"},
+      {"name": "ISO date only", "cost": "0", "platform_fee": "0", "timestamp": "2026-12-13", "verdict": "send"},
+      {"name": "free-text timestamp", "cost": "0", "platform_fee": "0", "timestamp": "yesterday", "verdict": "refuse", "reason": "timestamp"},
+      {"name": "impossible date", "cost": "0", "platform_fee": "0", "timestamp": "2026-13-45T10:00:00Z", "verdict": "refuse", "reason": "timestamp"},
+      {"name": "finite compute_time", "cost": "0", "platform_fee": "0", "compute_time": "12.5", "verdict": "send"},
+      {"name": "infinite compute_time", "cost": "0", "platform_fee": "0", "compute_time": "Infinity", "verdict": "refuse", "reason": "compute_time"},
+      {"name": "NaN compute_time", "cost": "0", "platform_fee": "0", "compute_time": "NaN", "verdict": "refuse", "reason": "compute_time"},
+      {"name": "negative compute_time", "cost": "0", "platform_fee": "0", "compute_time": "-1", "verdict": "refuse", "reason": "compute_time"}
+    ]
+  }
+}

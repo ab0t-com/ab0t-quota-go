@@ -124,6 +124,9 @@ type Error struct {
 	Status int
 	URL    string
 	Body   string
+	// RetryAfterHeader (v0.3.3) is the response's Retry-After header, verbatim ("" when absent).
+	// RetryAfter() reads it.
+	RetryAfterHeader string
 }
 
 func (e *Error) Error() string {
@@ -218,7 +221,8 @@ func (c *Client) do(req *http.Request, out any) error {
 		return fmt.Errorf("httpx: %s: response larger than %d bytes refused", req.URL.String(), MaxResponseBytes)
 	}
 	if resp.StatusCode >= 400 {
-		return &Error{Status: resp.StatusCode, URL: req.URL.String(), Body: string(body)}
+		return &Error{Status: resp.StatusCode, URL: req.URL.String(), Body: string(body),
+			RetryAfterHeader: resp.Header.Get("Retry-After")}
 	}
 	if out == nil || len(body) == 0 {
 		return nil
@@ -229,11 +233,34 @@ func (c *Client) do(req *http.Request, out any) error {
 	return nil
 }
 
-// RetryAfter pulls Retry-After (seconds) from an *Error response. Returns
-// 0 if absent or unparseable. The Status, URL, Body fields contain the
-// rest of the error context.
+// RetryAfter is the wait the response's Retry-After header asked for — delta-seconds or an HTTP date
+// (v0.3.3; it always returned 0 before). 0 when absent, unreadable, negative or in the past.
 func (e *Error) RetryAfter() time.Duration {
-	return 0 // Body parsing handled by consumer; left intentionally simple.
+	if e == nil {
+		return 0
+	}
+	return ParseRetryAfter(e.RetryAfterHeader, time.Now())
+}
+
+// ParseRetryAfter reads a Retry-After header value (delta-seconds or an HTTP date) as a duration
+// from now (v0.3.3). 0 when absent, unreadable, negative, not finite or in the past.
+func ParseRetryAfter(v string, now time.Time) time.Duration {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0
+	}
+	if secs, err := strconv.ParseFloat(v, 64); err == nil {
+		if secs != secs || secs <= 0 || secs > 1e9 { // NaN, negative / zero, absurd
+			return 0
+		}
+		return time.Duration(secs * float64(time.Second))
+	}
+	if when, err := http.ParseTime(v); err == nil {
+		if d := when.Sub(now); d > 0 {
+			return d
+		}
+	}
+	return 0
 }
 
 func truncate(s string, n int) string {

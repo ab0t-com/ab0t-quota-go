@@ -366,10 +366,13 @@
       ],
       "permanent_statuses_void_and_alert": [
         400,
-        401,
-        403,
         404,
         422
+      ],
+      "404_permanent_only_with_code": "BILLING_ACCOUNT_NOT_FOUND",
+      "config_fault_statuses_retry_never_void": [
+        401,
+        403
       ],
       "ambiguous_409_must_RETRY_never_ack": true,
       "409_is_not_a_success": true,

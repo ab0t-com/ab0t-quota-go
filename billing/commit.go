@@ -41,11 +41,19 @@ const (
 //	                         for this usage; investigate (SettleActivation lands late usage)
 //	CommitNotFound           404 RESERVATION_NOT_FOUND, or billing's uncoded ownership 404 — no live
 //	                         reservation under this id for this org (SettleActivation if usage happened)
-//	CommitConflict           409 CONCURRENT_MODIFICATION / RESERVATION_COMMIT_CONFLICT — retry
+//	CommitConflict           409 CONCURRENT_MODIFICATION / RESERVATION_COMMIT_CONFLICT /
+//	                         IDEMPOTENCY_IN_PROGRESS / IDEMPOTENCY_PRIOR_INCOMPLETE /
+//	                         OPERATION_REPLAY_UNAVAILABLE (v0.3.3: the last three were CommitFailed) —
+//	                         retry the same commit. IDEMPOTENCY_IN_PROGRESS (this commit still in flight)
+//	                         is repeated inside the call first (3 attempts, honouring Retry-After)
 //	CommitUnavailable        5xx, connect failure, timeout, transport error, unreadable 2xx body —
 //	                         billing's answer is UNKNOWN; retrying the SAME commit is safe (billing
-//	                         replays a completed commit or answers ALREADY_SETTLED)
+//	                         replays a completed commit or answers ALREADY_SETTLED). Includes billing's
+//	                         503 COMMIT_UNAVAILABLE "Commit temporarily unavailable; retry request"
 //	CommitFailed             anything else (400/401/403/422, an uncoded 409, an unknown code)
+//
+// A 404 RESERVATION_NOT_FOUND can also mean the commit lost a race to a refund of the same reservation
+// (billing, Dec 2026): the hold was released and no money was taken for this usage.
 type CommitOutcome string
 
 const (
@@ -85,7 +93,11 @@ var commitCodeOutcomes = map[commitKey]CommitOutcome{
 	{409, "RESERVATION_NOT_ACTIVE"}:      CommitNotActive,
 	{409, "CONCURRENT_MODIFICATION"}:     CommitConflict,
 	{409, "RESERVATION_COMMIT_CONFLICT"}: CommitConflict,
-	{404, "RESERVATION_NOT_FOUND"}:       CommitNotFound,
+	// v0.3.3: the same commit in flight / an earlier attempt to finish / a replay not readable yet
+	{409, "IDEMPOTENCY_IN_PROGRESS"}:      CommitConflict,
+	{409, "IDEMPOTENCY_PRIOR_INCOMPLETE"}: CommitConflict,
+	{409, "OPERATION_REPLAY_UNAVAILABLE"}: CommitConflict,
+	{404, "RESERVATION_NOT_FOUND"}:        CommitNotFound,
 	// billing's /commit ownership guard answers an UNCODED 404 on purpose (no enumeration oracle)
 	{404, ""}: CommitNotFound,
 }
@@ -228,6 +240,7 @@ func BuildCommitBody(orgID, reservationID string, in CommitRequest) (map[string]
 // happened — see CommitOutcome. A request billing would refuse or could not price is an error
 // wrapping ErrInvalidRequest, returned before any network call. Every billing answer and every
 // transport failure is a result (CommitUnavailable when the answer is unknown), never an error.
+// v0.3.3: 409 IDEMPOTENCY_IN_PROGRESS is repeated in the call first (see CommitConflict).
 func (c *Client) CommitReservationResult(ctx context.Context, orgID, reservationID string, in CommitRequest) (*CommitResult, error) {
 	org, err := seg("CommitReservationResult", "org id", orgID)
 	if err != nil {
@@ -238,7 +251,11 @@ func (c *Client) CommitReservationResult(ctx context.Context, orgID, reservation
 		return nil, err
 	}
 	var raw json.RawMessage
-	if err := c.http.POST(ctx, "/billing/"+org+"/commit", body, &raw); err != nil {
+	// v0.3.3: 409 IDEMPOTENCY_IN_PROGRESS (this commit still in flight) is repeated with the same body
+	// (3 attempts, honouring Retry-After) before it is reported as CommitConflict.
+	if err := c.retrying(ctx, "commit", false, func() error {
+		return c.http.POST(ctx, "/billing/"+org+"/commit", body, &raw)
+	}); err != nil {
 		var he *httpx.Error
 		if !errors.As(err, &he) {
 			// No HTTP answer (connect failure, timeout, refused redirect) or an unreadable 2xx body:

@@ -96,8 +96,10 @@ func TestClassifyCommitError_PythonTable_20261123(t *testing.T) {
 			t.Errorf("ClassifyCommitError(%d, %q) = %s, want %s", c.status, c.code, got, c.want)
 		}
 	}
-	if len(commitCodeOutcomes) != 6 {
-		t.Fatalf("the code table has %d rows; the Python table has 6 — keep them identical", len(commitCodeOutcomes))
+	// v0.3.3 / 0.7.4 (ticket 20261213_consumer_compatibility): both tables gained IDEMPOTENCY_IN_PROGRESS,
+	// IDEMPOTENCY_PRIOR_INCOMPLETE and OPERATION_REPLAY_UNAVAILABLE → conflict (6 → 9 rows, in both).
+	if len(commitCodeOutcomes) != 9 {
+		t.Fatalf("the code table has %d rows; the Python table has 9 — keep them identical", len(commitCodeOutcomes))
 	}
 }
 
